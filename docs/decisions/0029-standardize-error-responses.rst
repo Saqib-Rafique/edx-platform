@@ -42,13 +42,54 @@ Implementation requirements:
   * ``type`` (URI identifying the problem type)
   * ``title`` (short, human-readable summary)
   * ``status`` (HTTP status code)
-  * ``detail`` (human-readable explanation specific to this occurrence)
+  * ``detail`` (developer-facing explanation specific to this occurrence; stable English text, safe
+    for log aggregators and APM tools)
   * ``instance`` (URI identifying this specific occurrence, when available)
+  * ``user_message`` *(optional)* — a human-readable, potentially-translatable string intended for
+    display in MFEs or end-user UIs. MFE clients should prefer mapping the ``type`` URI to a
+    locally-translated string; use ``user_message`` when the server must supply context that cannot
+    be expressed by ``type`` alone.
 
 * For validation errors, include a predictable extension member, e.g. ``errors`` (a dict mapping
   field/path to a list of messages). The shape must be consistent across apps.
-* Define a small catalog of common ``type`` URIs for shared errors (authz failure, not found, validation,
-  rate-limited, etc.), and allow app-specific types when needed.
+* Define a small catalog of common ``type`` URIs for shared errors. Initial entries:
+
+  .. list-table::
+     :header-rows: 1
+     :widths: 50 10 40
+
+     * - URI
+       - Status
+       - When to use
+     * - ``https://open-edx.org/errors/not-found``
+       - 404
+       - Resource does not exist
+     * - ``https://open-edx.org/errors/authz``
+       - 403
+       - Authenticated but not authorized
+     * - ``https://open-edx.org/errors/authn``
+       - 401
+       - Not authenticated
+     * - ``https://open-edx.org/errors/validation``
+       - 400
+       - Request body / query-param validation failure
+     * - ``https://open-edx.org/errors/rate-limited``
+       - 429
+       - Rate limit exceeded
+     * - ``https://open-edx.org/errors/internal``
+       - 500
+       - Unexpected server error
+
+  App-specific types may extend this catalog; they must still be absolute URIs.
+* Ensure **all** API endpoints return JSON error responses — including on unhandled 500 errors.
+  The platform-level DRF exception handler must catch exceptions that would otherwise produce
+  Django's default HTML error page and return a JSON body in the standardized format instead.
+  Endpoints not using DRF's ``APIView`` must be identified and wrapped accordingly.
+* Preserve **CORS headers** on error responses. When the exception handler short-circuits the
+  normal response cycle, ``Access-Control-*`` headers set by ``django-cors-headers`` can be
+  dropped, causing browsers to surface a misleading CORS error rather than the actual error
+  body. The platform-level exception handler must ensure CORS headers are not stripped from
+  error responses.
 * Ensure the schema is documented and enforced in DRF (exception handler + drf-spectacular schema).
 
 Relevance in edx-platform
@@ -78,6 +119,7 @@ Code example (target shape)
      "title": "Validation Error",
      "status": 400,
      "detail": "The request body failed validation.",
+     "user_message": "Some required fields are missing or invalid.",
      "instance": "/api/courses/v1/",
      "errors": {
        "course_id": ["This field is required."],
@@ -136,10 +178,14 @@ Alternatives Considered
 Rollout Plan
 ------------
 
-1. Introduce a shared DRF exception handler (platform-level) that emits the standardized error shape.
-2. Add contract tests for a representative set of endpoints (including those known to exhibit issues).
-3. Migrate apps module-by-module; keep a short deprecation window for legacy shapes where feasible.
-4. Update API documentation to specify the standard error schema.
+1. Introduce a shared DRF exception handler (platform-level) that emits the standardized error shape,
+   including catching unhandled exceptions that would otherwise produce Django's HTML 500 page.
+2. Verify CORS headers (``Access-Control-*``) are preserved on all error responses; update the
+   exception handler if ``django-cors-headers`` does not run before it.
+3. Add contract tests for a representative set of endpoints (including those known to exhibit issues).
+4. Audit and fix endpoints that still return HTML errors on 500 (e.g. non-``APIView`` entry points).
+5. Migrate apps module-by-module; keep a short deprecation window for legacy shapes where feasible.
+6. Update API documentation to specify the standard error schema.
 
 References
 ----------
