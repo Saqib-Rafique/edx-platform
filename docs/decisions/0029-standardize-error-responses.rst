@@ -42,16 +42,25 @@ Implementation requirements:
   * ``type`` (URI identifying the problem type)
   * ``title`` (short, human-readable summary)
   * ``status`` (HTTP status code)
-  * ``detail`` (developer-facing explanation specific to this occurrence; stable English text, safe
-    for log aggregators and APM tools)
-  * ``instance`` (URI identifying this specific occurrence, when available)
+  * ``detail`` (stable, developer-facing explanation specific to this occurrence; safe for log
+    aggregators and APM tools — see *Note on RFC 9457 deviation* below)
+  * ``instance`` (the URI of the request that produced this error, e.g. the request path; see
+    *Note on ``instance``* below)
   * ``user_message`` *(optional)* — a human-readable, potentially-translatable string intended for
     display in MFEs or end-user UIs. MFE clients should prefer mapping the ``type`` URI to a
     locally-translated string; use ``user_message`` when the server must supply context that cannot
     be expressed by ``type`` alone.
 
-* For validation errors, include a predictable extension member, e.g. ``errors`` (a dict mapping
-  field/path to a list of messages). The shape must be consistent across apps.
+* For validation errors, include a predictable extension member ``errors``: a dict mapping each
+  invalid field/path to a list of error message strings. This maps directly onto DRF's native
+  ``ValidationError.detail`` dict, so the central exception handler can populate it without
+  per-view changes. Example::
+
+    "errors": {
+        "course_id": ["This field is required."],
+        "display_name": ["Ensure this field has no more than 255 characters."]
+    }
+
 * Define a small catalog of common ``type`` URIs for shared errors. Initial entries:
 
   .. list-table::
@@ -61,36 +70,68 @@ Implementation requirements:
      * - URI
        - Status
        - When to use
-     * - ``https://open-edx.org/errors/not-found``
+     * - ``https://openedx.org/errors/not-found``
        - 404
        - Resource does not exist
-     * - ``https://open-edx.org/errors/authz``
+     * - ``https://openedx.org/errors/authz``
        - 403
        - Authenticated but not authorized
-     * - ``https://open-edx.org/errors/authn``
+     * - ``https://openedx.org/errors/authn``
        - 401
        - Not authenticated
-     * - ``https://open-edx.org/errors/validation``
+     * - ``https://openedx.org/errors/validation``
        - 400
        - Request body / query-param validation failure
-     * - ``https://open-edx.org/errors/rate-limited``
+     * - ``https://openedx.org/errors/rate-limited``
        - 429
        - Rate limit exceeded
-     * - ``https://open-edx.org/errors/internal``
+     * - ``https://openedx.org/errors/internal``
        - 500
        - Unexpected server error
 
   App-specific types may extend this catalog; they must still be absolute URIs.
+
+  These URIs serve as **opaque, stable identifiers** first. They *should* eventually resolve to
+  human-readable documentation pages describing the error class, its causes, and remediation
+  steps — but dereference-ability is not a requirement for the initial rollout. Clients must
+  treat ``type`` as an opaque string and never rely on HTTP-fetching it at runtime.
 * Ensure **all** API endpoints return JSON error responses — including on unhandled 500 errors.
   The platform-level DRF exception handler must catch exceptions that would otherwise produce
   Django's default HTML error page and return a JSON body in the standardized format instead.
   Endpoints not using DRF's ``APIView`` must be identified and wrapped accordingly.
+* For **5xx / unhandled exceptions**, the handler must return a **generic error body** regardless
+  of ``DEBUG`` mode — no stack traces, no internal exception messages, and no sensitive system
+  details must be included in the response. Only the ``https://openedx.org/errors/internal``
+  ``type`` and a fixed ``"Internal Server Error"`` title are safe to return. Detailed diagnostics
+  belong in server-side logs and APM tooling, not in API responses.
 * Preserve **CORS headers** on error responses. When the exception handler short-circuits the
   normal response cycle, ``Access-Control-*`` headers set by ``django-cors-headers`` can be
   dropped, causing browsers to surface a misleading CORS error rather than the actual error
   body. The platform-level exception handler must ensure CORS headers are not stripped from
   error responses.
-* Ensure the schema is documented and enforced in DRF (exception handler + drf-spectacular schema).
+* Ensure the schema is **documented in drf-spectacular** by registering the standardized error
+  shape as a reusable component (``#/components/schemas/ErrorResponse``), so all API endpoint
+  docs automatically reference it for 4xx/5xx response types.
+
+Note on RFC 9457 deviation
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+`RFC 9457 <https://www.rfc-editor.org/rfc/rfc9457>`_ (Problem Details for HTTP APIs) defines
+``detail`` as a "human-readable explanation" intended for the client/end-user. This ADR
+intentionally deviates from that definition: we use ``detail`` for a **stable, developer-facing,
+English-language** string that is safe to forward to APM systems and log aggregators. User-facing
+copy is carried in the separate ``user_message`` field instead. This separation keeps localizable,
+UI-bound strings out of the machine-readable layer while still providing a meaningful explanation
+for developers and on-call engineers.
+
+Note on ``instance``
+~~~~~~~~~~~~~~~~~~~~
+
+The ``instance`` field in this ADR is the **URI of the request that produced the error** (e.g.
+``request.build_absolute_uri()``). It is *not* a dereferenceable URL pointing to a stored error
+record. RFC 9457 permits ``instance`` to be either relative or absolute and does not require it to
+be dereferenceable; using the request URI is a valid and practical application of the field for
+correlation and support purposes.
 
 Relevance in edx-platform
 -------------------------
@@ -106,6 +147,8 @@ Current error shapes in the codebase are inconsistent:
   HTTP 200 with ``success: true/false`` and ``error_code`` for some failures.
 * **ORA Staff Grader** (``lms/djangoapps/ora_staff_grader/errors.py``) uses a custom
   ``ErrorSerializer`` with an ``error`` field.
+* **Enrollment API** (``openedx/core/djangoapps/enrollments/``) returns
+  ``{"message": "..."}`` or ``{"message": "...", "localizedMessage": "..."}`` for errors.
 
 Code example (target shape)
 ---------------------------
@@ -115,7 +158,7 @@ Code example (target shape)
 .. code-block:: json
 
    {
-     "type": "https://open-edx.org/errors/validation",
+     "type": "https://openedx.org/errors/validation",
      "title": "Validation Error",
      "status": 400,
      "detail": "The request body failed validation.",
@@ -136,10 +179,20 @@ Code example (target shape)
        from rest_framework.views import exception_handler
        response = exception_handler(exc, context)
        if response is None:
-           return response
+           # DRF returned None — unhandled exception (e.g. IntegrityError, unexpected 5xx).
+           # Always return a generic body; never include stack traces or exception details.
+           return Response(
+               {
+                   "type": "https://openedx.org/errors/internal",
+                   "title": "Internal Server Error",
+                   "status": 500,
+                   "detail": "An unexpected error occurred. Please try again later.",
+               },
+               status=500,
+           )
        request = context.get("request")
        body = {
-           "type": f"https://open-edx.org/errors/{_error_type(exc)}",
+           "type": f"https://openedx.org/errors/{_error_type(exc)}",
            "title": _error_title(exc),
            "status": response.status_code,
            "detail": _flatten_detail(response.data),
@@ -160,7 +213,7 @@ Positive
 
 * Clients can implement a single error-handling path across services.
 * AI agents and external integrations can programmatically detect and classify error states.
-* Removes “hidden failures” caused by HTTP 200 + ``success: false`` patterns.
+* Removes "hidden failures" caused by HTTP 200 + ``success: false`` patterns.
 
 Negative / Trade-offs
 ~~~~~~~~~~~~~~~~~~~~~
@@ -174,6 +227,12 @@ Alternatives Considered
 * **Keep per-app formats**: rejected due to interoperability and client complexity.
 * **Use DRF defaults only**: rejected because DRF defaults still vary across validation/auth exceptions
   unless centrally handled and documented.
+* **`drf-standardized-errors <https://github.com/ghazi-git/drf-standardized-errors>`_**: a well-maintained
+  third-party library that implements RFC 9457-style responses for DRF. Considered but not adopted
+  because: (a) it would add a new dependency to platform core, (b) we need custom behavior for CORS
+  header preservation and the non-``APIView`` 500 path that would require overriding most of the
+  library anyway, and (c) the contract defined here is lightweight enough to implement directly in
+  the platform exception handler without a library.
 
 Rollout Plan
 ------------
@@ -190,5 +249,7 @@ Rollout Plan
 References
 ----------
 
-* Open edX REST API Standards: “Inconsistent Error Response Structure” and alignment with structured,
+* Open edX REST API Standards: "Inconsistent Error Response Structure" and alignment with structured,
   interoperable error payloads across services.
+* `RFC 9457 – Problem Details for HTTP APIs <https://www.rfc-editor.org/rfc/rfc9457>`_
+* `drf-standardized-errors <https://github.com/ghazi-git/drf-standardized-errors>`_
